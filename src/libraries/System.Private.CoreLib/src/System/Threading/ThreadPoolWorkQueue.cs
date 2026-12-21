@@ -111,107 +111,104 @@ namespace System.Threading
 
             private SpinLock m_foreignLock = new SpinLock(enableThreadOwnerTracking: false);
 
-            // The most recently queued local work item. The owning thread runs it as soon as its current work item returns.
-            // Other threads may only steal it once it has been waiting for at least RunNextStealDelayTicks, so that a
-            // continuation queued by a short work item stays on the same thread instead of bouncing between threads.
-            private object? m_runNext;
-
-            // To keep the clock off of the owner's queueing path, waiting times are measured by other threads, from the
-            // time they first see the run-next item or a non-empty array. The owner resets these to 0 when queueing into
-            // an empty slot or array. Precision is not important, these are only used for heuristics.
-            private long m_runNextSeenTimestamp;
-            private long m_arraySeenTimestamp;
-
-            private static long GetWaitTime(ref long seenTimestamp, long now)
+            [StructLayout(LayoutKind.Explicit, Size = Internal.PaddingHelpers.CACHE_LINE_SIZE)]
+            private struct CacheLinePadding
             {
-                long seen = Volatile.Read(ref seenTimestamp);
-                if (seen == 0)
-                {
-                    Interlocked.CompareExchange(ref seenTimestamp, now, 0);
-                    return 0;
-                }
-
-                return now - seen;
+                /// <safety>Empty cache-line padding struct containing only a primitive byte.</safety>
+                [FieldOffset(0)]
+                public safe byte _pad;
             }
 
+            // Isolate the hot owner run-next fields on their own cache line so foreign steals
+            // against m_array / m_headIndex / m_foreignLock do not false-share with m_runNext.
+            private CacheLinePadding _padBeforeRunNext;
+
+            // The most recently queued local work item. The owning thread runs it as soon as its current work item returns.
+            // Other threads may only steal it once it has been waiting for at least RunNextStealDelayTicks, or immediately
+            // if m_runNextExposed is set (blocking hook, burst, or stalled-work detection).
+            private object? m_runNext;
+
+            // Monotonically incremented by the owning thread on every push into m_runNext.
+            // Watchers and thieves compare epochs in their own private memory so they NEVER write to this
+            // cache line during healthy operation (eliminating RFO cache-line ping-pong).
+            private int m_runNextEpoch;
+
+            // 1 when the run-next item may be stolen immediately (owner is blocking, burst > 1 item, or watcher
+            // detected a stall). Reset to 0 by the owner on the next push into an empty slot.
+            private int m_runNextExposed;
+
+            private CacheLinePadding _padAfterRunNext;
+
             /// <summary>
-            /// Places the work item into the run-next slot if it is empty, otherwise into the queue.
+            /// Places the work item into the run-next slot if it is empty, otherwise exposes the existing slot item
+            /// immediately and pushes the new item into the stealable array queue.
             /// </summary>
             /// <returns>
-            /// true if the item was placed into the slot, in which case it is only reachable by other threads after the
-            /// steal delay; false if it was placed into the queue and is immediately available to be stolen.
+            /// true if the item was placed into the slot; false if it was placed into the queue.
             /// </returns>
             public bool LocalPushRunNext(object obj)
             {
                 if (m_runNext is not null)
                 {
-                    // When queueing a burst of work items, only the first one goes to the run-next slot. Swapping each
-                    // new item into the slot would double the cost of queueing in that case.
+                    // Queuing a burst (>1 item): expose the existing run-next item immediately so thieves can
+                    // pick it up during fan-out / SPSC bursts instead of stranding item #1 for the steal delay.
+                    if (m_runNextExposed == 0)
+                    {
+                        Volatile.Write(ref m_runNextExposed, 1);
+                    }
+
                     LocalPush(obj);
                     return false;
                 }
 
-                if (m_runNextSeenTimestamp != 0)
+                if (m_runNextExposed != 0)
                 {
-                    m_runNextSeenTimestamp = 0;
+                    m_runNextExposed = 0;
                 }
 
-                // The exchange is a full fence, so the caller's subsequent check for a pending thread request
-                // cannot be reordered before the item becomes visible.
+                m_runNextEpoch++;
+
+                // Only the owning thread ever writes a non-null value into m_runNext, so observing null above
+                // guarantees prev is null. The exchange provides the full fence needed before the caller checks
+                // for watching/spinning workers or pending thread requests.
                 object? prev = Interlocked.Exchange(ref m_runNext, obj);
-                if (prev is null)
-                {
-                    return true;
-                }
-
-                LocalPush(prev);
-                return false;
+                Debug.Assert(prev is null);
+                return true;
             }
 
-            public bool HasRunNext => m_runNext is not null;
+            public bool HasRunNext => Volatile.Read(ref m_runNext) is not null;
+
+            public int RunNextEpoch => Volatile.Read(ref m_runNextEpoch);
+
+            public bool IsRunNextExposed => Volatile.Read(ref m_runNextExposed) != 0;
 
             public bool HasArrayWork => m_headIndex < m_tailIndex;
 
-            private object? TakeRunNext() =>
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            public object? TakeRunNext() =>
                 m_runNext is not null ? Interlocked.Exchange(ref m_runNext, null) : null;
+
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            public object? LocalPopArray() =>
+                m_headIndex < m_tailIndex ? LocalPopCore() : null;
 
             /// <summary>Makes the run-next item, if any, immediately available for stealing.</summary>
             /// <remarks>
             /// This may be called when the owning thread is about to block, including from within operations on this
             /// queue, for instance when SpinLock contention leads to Thread.Sleep. So it must not modify the queue itself;
-            /// it only backdates the time at which the item was first seen.
+            /// it only marks the slot as exposed.
             /// </remarks>
             public void ExposeRunNext()
             {
-                if (m_runNext is not null)
+                if (m_runNext is not null && m_runNextExposed == 0)
                 {
-                    Volatile.Write(ref m_runNextSeenTimestamp, 1);
+                    Volatile.Write(ref m_runNextExposed, 1);
                 }
-            }
-
-            /// <summary>
-            /// Returns whether this queue holds work that has been waiting for longer than <paramref name="stallTicks"/>,
-            /// which suggests that the owning thread is busy or blocked and another thread should be requested.
-            /// </summary>
-            public bool HasStalledWork(long now, long stallTicks)
-            {
-                if (m_runNext is not null && GetWaitTime(ref m_runNextSeenTimestamp, now) > stallTicks)
-                {
-                    return true;
-                }
-
-                return m_headIndex < m_tailIndex && GetWaitTime(ref m_arraySeenTimestamp, now) > stallTicks;
             }
 
             public void LocalPush(object obj)
             {
                 int tail = m_tailIndex;
-
-                if (tail <= m_headIndex && m_arraySeenTimestamp != 0)
-                {
-                    // The array is transitioning from empty to non-empty
-                    m_arraySeenTimestamp = 0;
-                }
 
                 // We're going to increment the tail; if we'll overflow, then we need to reset our counts
                 if (tail == int.MaxValue)
@@ -437,13 +434,13 @@ namespace System.Threading
 
             public bool CanSteal => m_headIndex < m_tailIndex || m_runNext is not null;
 
-            public object? TrySteal(ref bool missedSteal)
+            public object? TrySteal(ref bool missedSteal, ThreadPoolWorkQueueThreadLocals thiefTl)
             {
                 while (true)
                 {
                     if (m_headIndex >= m_tailIndex)
                     {
-                        return TryStealRunNext(ref missedSteal);
+                        return TryStealRunNext(ref missedSteal, thiefTl);
                     }
 
                     {
@@ -491,15 +488,32 @@ namespace System.Threading
                 }
             }
 
-            private object? TryStealRunNext(ref bool missedSteal)
+            private object? TryStealRunNext(ref bool missedSteal, ThreadPoolWorkQueueThreadLocals thiefTl)
             {
-                object? runNext = m_runNext;
+                object? runNext = Volatile.Read(ref m_runNext);
                 if (runNext is null)
                 {
                     return null;
                 }
 
-                if (GetWaitTime(ref m_runNextSeenTimestamp, Stopwatch.GetTimestamp()) >= s_runNextStealDelayTicks)
+                bool canStealNow = Volatile.Read(ref m_runNextExposed) != 0 || s_runNextStealDelayTicks == 0;
+                if (!canStealNow)
+                {
+                    int epoch = Volatile.Read(ref m_runNextEpoch);
+                    long now = Stopwatch.GetTimestamp();
+                    if (ReferenceEquals(thiefTl.lastSeenRunNextQueue, this) && thiefTl.lastSeenRunNextEpoch == epoch)
+                    {
+                        canStealNow = (now - thiefTl.lastSeenRunNextTimestamp) >= s_runNextStealDelayTicks;
+                    }
+                    else
+                    {
+                        thiefTl.lastSeenRunNextQueue = this;
+                        thiefTl.lastSeenRunNextEpoch = epoch;
+                        thiefTl.lastSeenRunNextTimestamp = now;
+                    }
+                }
+
+                if (canStealNow)
                 {
                     if (Interlocked.CompareExchange(ref m_runNext, null, runNext) == runNext)
                     {
@@ -587,40 +601,177 @@ namespace System.Threading
 
         private static long s_lastStalledWorkCheckTimestamp;
 
+        internal const int WorkerSpinAction_None = 0;
+        internal const int WorkerSpinAction_Spin = 1;
+        internal const int WorkerSpinAction_SleepWatch = 2;
+        internal const int WorkerSpinAction_WorkRequested = 3;
+
+        // Fairness bounds so tight run-next chains cannot starve local array or global queue work items.
+        private const int MaxConsecutiveRunNext = 32;
+        private const int GlobalQueueCheckMask = 63; // check global queues every 64 dispatches (like Go's schedtick % 61)
+        private const int AdaptiveDeferSkipCount = 4;
+
+        private struct QueueWatchState
+        {
+            public WorkStealingQueue? Queue;
+            public int LastRunNextEpoch;
+            public long RunNextFirstSeen;
+            public bool RunNextProgressed;
+        }
+
+        private static int s_watcherScanLock;
+        private static QueueWatchState[] s_watcherStates = [];
+
         /// <summary>
-        /// Called by spinning worker threads. Requests a worker if there is stealable or stalled local work.
+        /// Returns whether any worker's local queue currently holds a run-next work item.
+        /// </summary>
+        internal static bool HasAnyDeferredWork()
+        {
+            foreach (WorkStealingQueue queue in WorkStealingQueueList.Queues)
+            {
+                if (queue.HasRunNext)
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        /// <summary>
+        /// Called by spinning/watching worker threads. Requests a worker if there is stealable or stalled local work.
+        /// Uses watcher-private state so healthy hot workers never suffer cache-line invalidations from watchers.
         /// </summary>
         /// <param name="stopping">
-        /// true if the calling thread was the last spinner and is about to stop spinning. In that case a worker is
+        /// true if the calling thread was the last spinner/watcher and is about to stop. In that case a worker is
         /// requested if there is any deferred work, since nobody else would be watching it.
         /// </param>
-        /// <returns>true if there is deferred work, in which case the caller should keep spinning.</returns>
-        internal static bool OnWorkerSpin(bool stopping)
+        internal static int OnWorkerSpin(bool stopping)
         {
             Debug.Assert(s_deferWorkerRequests);
 
-            long now = Stopwatch.GetTimestamp();
-            bool hasDeferredWork = false;
-            foreach (WorkStealingQueue queue in WorkStealingQueueList.Queues)
+            WorkStealingQueue[] queues = WorkStealingQueueList.Queues;
+            if (stopping)
             {
-                // Work in the array part of a queue can be stolen right away. Normally queueing it requests a worker,
-                // but that request may have been satisfied by a worker that didn't request another one (see
-                // s_lazyDispatchRequest), so request one here. This thread is spinning and will likely take it.
-                if (queue.HasArrayWork || queue.HasStalledWork(now, s_stalledWorkTicks))
+                foreach (WorkStealingQueue queue in queues)
                 {
-                    ThreadPool.EnsureWorkerRequested();
-                    return true;
+                    if (queue.HasRunNext || queue.HasArrayWork)
+                    {
+                        ThreadPool.EnsureWorkerRequested();
+                        return WorkerSpinAction_WorkRequested;
+                    }
                 }
 
-                hasDeferredWork |= queue.HasRunNext;
+                return WorkerSpinAction_None;
             }
 
-            if (stopping && hasDeferredWork)
+            if (Interlocked.Exchange(ref s_watcherScanLock, 1) != 0)
             {
-                ThreadPool.EnsureWorkerRequested();
+                return WorkerSpinAction_None;
             }
 
-            return hasDeferredWork;
+            try
+            {
+                return ScanQueuesForStalledWork(queues);
+            }
+            finally
+            {
+                Volatile.Write(ref s_watcherScanLock, 0);
+            }
+        }
+
+        private static int ScanQueuesForStalledWork(WorkStealingQueue[] queues)
+        {
+            int len = queues.Length;
+            QueueWatchState[] states = s_watcherStates;
+            if (states.Length < len)
+            {
+                Array.Resize(ref states, len);
+                s_watcherStates = states;
+            }
+
+            long now = Stopwatch.GetTimestamp();
+            bool hasDeferredWork = false;
+            bool anyUnprogressed = false;
+
+            for (int i = 0; i < len; i++)
+            {
+                WorkStealingQueue queue = queues[i];
+                if (queue.HasArrayWork)
+                {
+                    ThreadPool.EnsureWorkerRequested();
+                    return WorkerSpinAction_WorkRequested;
+                }
+
+                ref QueueWatchState state = ref states[i];
+                int epoch = queue.RunNextEpoch;
+
+                if (!queue.HasRunNext)
+                {
+                    // If this queue was actively churning through run-next items and its epoch advanced since our
+                    // last observation, we just happened to peek during the brief execution window between pop and push.
+                    // Keep SleepWatch active so we don't thrash park/wake every 1ms while the chain is still hot.
+                    if (ReferenceEquals(state.Queue, queue) && state.RunNextProgressed && state.LastRunNextEpoch != epoch)
+                    {
+                        state.LastRunNextEpoch = epoch;
+                        state.RunNextFirstSeen = now;
+                        hasDeferredWork = true;
+                    }
+                    else if (ReferenceEquals(state.Queue, queue) && state.RunNextFirstSeen != 0)
+                    {
+                        state.RunNextFirstSeen = 0;
+                        state.RunNextProgressed = false;
+                    }
+
+                    continue;
+                }
+
+                hasDeferredWork = true;
+
+                if (queue.IsRunNextExposed)
+                {
+                    ThreadPool.EnsureWorkerRequested();
+                    state.RunNextFirstSeen = 0;
+                    state.RunNextProgressed = false;
+                    return WorkerSpinAction_WorkRequested;
+                }
+
+                if (!ReferenceEquals(state.Queue, queue) || state.RunNextFirstSeen == 0)
+                {
+                    state.Queue = queue;
+                    state.LastRunNextEpoch = epoch;
+                    state.RunNextFirstSeen = now;
+                    state.RunNextProgressed = false;
+                    anyUnprogressed = true;
+                }
+                else if (state.LastRunNextEpoch != epoch)
+                {
+                    // Owner popped and pushed a newer item: actively making progress.
+                    state.LastRunNextEpoch = epoch;
+                    state.RunNextFirstSeen = now;
+                    state.RunNextProgressed = true;
+                }
+                else if (now - state.RunNextFirstSeen >= s_stalledWorkTicks)
+                {
+                    // Same item has been waiting longer than StalledWorkUs: expose it and wake a worker.
+                    queue.ExposeRunNext();
+                    ThreadPool.EnsureWorkerRequested();
+                    state.RunNextFirstSeen = 0;
+                    state.RunNextProgressed = false;
+                    return WorkerSpinAction_WorkRequested;
+                }
+                else if (!state.RunNextProgressed)
+                {
+                    anyUnprogressed = true;
+                }
+            }
+
+            if (!hasDeferredWork)
+            {
+                return WorkerSpinAction_None;
+            }
+
+            return anyUnprogressed ? WorkerSpinAction_Spin : WorkerSpinAction_SleepWatch;
         }
 
         /// <summary>
@@ -632,7 +783,6 @@ namespace System.Threading
         {
             Debug.Assert(s_deferWorkerRequests);
 
-            // Throttle the scans, as they touch cache lines written by every worker thread
             long now = Stopwatch.GetTimestamp();
             long last = s_lastStalledWorkCheckTimestamp;
             if (now - last < s_stalledWorkTicks / 2 ||
@@ -641,16 +791,19 @@ namespace System.Threading
                 return false;
             }
 
-            foreach (WorkStealingQueue queue in WorkStealingQueueList.Queues)
+            if (Interlocked.Exchange(ref s_watcherScanLock, 1) != 0)
             {
-                if (queue.HasStalledWork(now, s_stalledWorkTicks))
-                {
-                    ThreadPool.EnsureWorkerRequested();
-                    return true;
-                }
+                return false;
             }
 
-            return false;
+            try
+            {
+                return ScanQueuesForStalledWork(WorkStealingQueueList.Queues) == WorkerSpinAction_WorkRequested;
+            }
+            finally
+            {
+                Volatile.Write(ref s_watcherScanLock, 0);
+            }
         }
 
         /// <summary>
@@ -891,18 +1044,30 @@ namespace System.Threading
                     }
                     else if (tl.workStealingQueue.LocalPushRunNext(callback) && s_deferWorkerRequests)
                     {
-                        // Thread locals only exist on worker threads, which only run user code from Dispatch, so this
-                        // thread will run the item when its current work item returns. If this thread stays busy, a
-                        // spinning worker detects the stalled item and requests a worker for it. If there is no spinning
-                        // worker, request one, it will keep spinning while there is deferred work. The exchange in
-                        // LocalPushRunNext is a full fence, see LowLevelLifoSemaphore.StopSpinning.
-#if CORECLR
-                        if (PortableThreadPool.HasSpinningWorkers)
+                        // Adaptive deferral: if this worker recently had its run-next item stolen (because it
+                        // ran long CPU work or blocked), temporarily skip deferring so continuations wake
+                        // immediately without waiting for stall detection.
+                        if (tl.deferSkipCount > 0)
                         {
-                            PortableThreadPool.ThreadPoolInstance.EnsureGateThreadRunning();
-                            return;
+                            tl.deferSkipCount--;
+                            tl.workStealingQueue.ExposeRunNext();
                         }
+                        else
+                        {
+                            tl.pushedRunNext = true;
+
+                            // Thread locals only exist on worker threads, which only run user code from Dispatch, so this
+                            // thread will run the item when its current work item returns. If this thread stays busy, a
+                            // watching worker detects the stalled item and requests a worker for it. If there is no watching
+                            // worker, request one. The exchange in LocalPushRunNext is a full fence, see
+                            // LowLevelLifoSemaphore.StopSpinning.
+#if CORECLR
+                            if (PortableThreadPool.HasSpinningWorkers)
+                            {
+                                return;
+                            }
 #endif
+                        }
                     }
                 }
                 else
@@ -1017,19 +1182,119 @@ namespace System.Threading
 
         public object? Dequeue(ThreadPoolWorkQueueThreadLocals tl, ref bool missedSteal)
         {
-            // Check for local work items
-            object? workItem = tl.workStealingQueue.LocalPop();
-            if (workItem != null)
+            object? workItem;
+            WorkStealingQueue localWsq = tl.workStealingQueue;
+
+            if (s_runNextEnabled)
             {
-                return workItem;
+                bool hadPushedRunNext = tl.pushedRunNext;
+                if (hadPushedRunNext)
+                {
+                    tl.pushedRunNext = false;
+                }
+
+                // Fairness: periodically poll global/high-priority queues (every 64 dispatches) and cap consecutive
+                // run-next pops so a tight continuation chain cannot starve global or local-array work items.
+                bool forceFairPoll = ((++tl.dispatchTick & GlobalQueueCheckMask) == 0) ||
+                    (tl.consecutiveRunNextCount >= MaxConsecutiveRunNext);
+
+                if (forceFairPoll)
+                {
+                    tl.consecutiveRunNextCount = 0;
+                    if (TryDequeueGlobal(tl, out workItem))
+                    {
+                        // If we still have a run-next item while switching to global work, expose it so another
+                        // worker can steal it if the global item takes a long time.
+                        if (localWsq.HasRunNext)
+                        {
+                            localWsq.ExposeRunNext();
+                        }
+                        return workItem;
+                    }
+
+                    workItem = localWsq.LocalPopArray();
+                    if (workItem != null)
+                    {
+                        return workItem;
+                    }
+                }
+
+                // Fast path: check run-next slot first.
+                workItem = localWsq.TakeRunNext();
+                if (workItem != null)
+                {
+                    tl.consecutiveRunNextCount++;
+                    return workItem;
+                }
+
+                // If we pushed into run-next during the previous work item and it's already gone, another thread
+                // stole it (meaning our work item ran long or blocked). Skip deferring for the next few enqueues.
+                if (hadPushedRunNext)
+                {
+                    tl.deferSkipCount = AdaptiveDeferSkipCount;
+                }
+
+                tl.consecutiveRunNextCount = 0;
+
+                workItem = localWsq.LocalPopArray();
+                if (workItem != null)
+                {
+                    return workItem;
+                }
+
+                if (!forceFairPoll && TryDequeueGlobal(tl, out workItem))
+                {
+                    return workItem;
+                }
+            }
+            else
+            {
+                // Check for local work items
+                workItem = localWsq.LocalPop();
+                if (workItem != null)
+                {
+                    return workItem;
+                }
+
+                if (TryDequeueGlobal(tl, out workItem))
+                {
+                    return workItem;
+                }
             }
 
+            // Try to steal from other threads' local work items
+            {
+                uint randomValue = tl.random.NextUInt32();
+                WorkStealingQueue[] queues = WorkStealingQueueList.Queues;
+                int c = queues.Length;
+                Debug.Assert(c > 0, "There must at least be a queue for this thread.");
+                int maxIndex = c - 1;
+                for (int i = (int)(randomValue % (uint)c); c > 0; i = i < maxIndex ? i + 1 : 0, c--)
+                {
+                    WorkStealingQueue otherQueue = queues[i];
+                    if (otherQueue != localWsq && otherQueue.CanSteal)
+                    {
+                        workItem = otherQueue.TrySteal(ref missedSteal, tl);
+                        if (workItem != null)
+                        {
+                            return workItem;
+                        }
+                    }
+                }
+            }
+
+            return null;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private bool TryDequeueGlobal(ThreadPoolWorkQueueThreadLocals tl, [MaybeNullWhen(false)] out object workItem)
+        {
             // Check for high-priority work items
             if (tl.isProcessingHighPriorityWorkItems)
             {
                 if (highPriorityWorkItems.TryDequeue(out workItem))
                 {
-                    return workItem;
+                    return true;
                 }
 
                 tl.isProcessingHighPriorityWorkItems = false;
@@ -1041,25 +1306,25 @@ namespace System.Threading
 #endif
                 TryStartProcessingHighPriorityWorkItemsAndDequeue(tl, out workItem))
             {
-                return workItem;
+                return true;
             }
 
             // Check for work items from the assigned global queue
             if (s_assignableWorkItemQueueCount > 0 && tl.assignedGlobalWorkItemQueue.TryDequeue(out workItem))
             {
-                return workItem;
+                return true;
             }
 
             // Check for work items from the global queue
             if (workItems.TryDequeue(out workItem))
             {
-                return workItem;
+                return true;
             }
 
             // Check for work items in other assignable global queues
-            uint randomValue = tl.random.NextUInt32();
             if (s_assignableWorkItemQueueCount > 0)
             {
+                uint randomValue = tl.random.NextUInt32();
                 int queueIndex = tl.queueIndex;
                 int c = s_assignableWorkItemQueueCount;
                 int maxIndex = c - 1;
@@ -1067,7 +1332,7 @@ namespace System.Threading
                 {
                     if (i != queueIndex && _assignableWorkItemQueues[i].TryDequeue(out workItem))
                     {
-                        return workItem;
+                        return true;
                     }
                 }
             }
@@ -1076,32 +1341,12 @@ namespace System.Threading
             // Check for low-priority work items
             if (s_prioritizationExperiment && lowPriorityWorkItems.TryDequeue(out workItem))
             {
-                return workItem;
+                return true;
             }
 #endif
 
-            // Try to steal from other threads' local work items
-            {
-                WorkStealingQueue localWsq = tl.workStealingQueue;
-                WorkStealingQueue[] queues = WorkStealingQueueList.Queues;
-                int c = queues.Length;
-                Debug.Assert(c > 0, "There must at least be a queue for this thread.");
-                int maxIndex = c - 1;
-                for (int i = (int)(randomValue % (uint)c); c > 0; i = i < maxIndex ? i + 1 : 0, c--)
-                {
-                    WorkStealingQueue otherQueue = queues[i];
-                    if (otherQueue != localWsq && otherQueue.CanSteal)
-                    {
-                        workItem = otherQueue.TrySteal(ref missedSteal);
-                        if (workItem != null)
-                        {
-                            return workItem;
-                        }
-                    }
-                }
-            }
-
-            return null;
+            workItem = null;
+            return false;
         }
 
         private bool HasVisibleWork(ThreadPoolWorkQueueThreadLocals tl)
@@ -1263,6 +1508,7 @@ namespace System.Threading
             // Save the start time
             //
             int startTickCount = Environment.TickCount;
+            WorkStealingQueue localWsq = tl.workStealingQueue;
 
             //
             // Loop until our quantum expires or there is no work.
@@ -1271,6 +1517,20 @@ namespace System.Threading
             {
                 if (workItem == null)
                 {
+                    if (s_runNextEnabled &&
+                        (((tl.dispatchTick + 1) & GlobalQueueCheckMask) != 0) &&
+                        tl.consecutiveRunNextCount < MaxConsecutiveRunNext)
+                    {
+                        workItem = localWsq.TakeRunNext();
+                        if (workItem != null)
+                        {
+                            tl.dispatchTick++;
+                            tl.pushedRunNext = false;
+                            tl.consecutiveRunNextCount++;
+                            goto HaveWorkItem;
+                        }
+                    }
+
                     missedSteal = false;
                     workItem = workQueue.Dequeue(tl, ref missedSteal);
 
@@ -1297,6 +1557,7 @@ namespace System.Threading
                     }
                 }
 
+            HaveWorkItem:
                 if (workQueue._loggingEnabled && FrameworkEventSource.Log.IsEnabled())
                 {
                     FrameworkEventSource.Log.ThreadPoolDequeueWorkObject(workItem);
@@ -1332,6 +1593,16 @@ namespace System.Threading
 
                 // Reset thread state after all user code for the work item has completed
                 currentThread.ResetThreadPoolThread();
+
+                // Fast-path amortization for consecutive run-next hops: avoid calling Environment.TickCount
+                // (a vDSO/syscall on Unix) and reading shared ThreadCounts on every tiny continuation hop.
+                // Any non-run-next item, stolen/long item (which resets consecutiveRunNextCount to 0), or every
+                // 16th consecutive run-next item performs the full NotifyWorkItemComplete and quantum check.
+                if (s_deferWorkerRequests && (tl.consecutiveRunNextCount & 15) != 0 && threadLocalCompletionCountNode is not null)
+                {
+                    threadLocalCompletionCountNode.Increment();
+                    continue;
+                }
 
                 //
                 // Notify the VM that we executed this workitem.  This is also our opportunity to ask whether Hill Climbing wants
@@ -1441,6 +1712,13 @@ namespace System.Threading
         public static ThreadPoolWorkQueueThreadLocals? threadLocals;
 
         public bool isProcessingHighPriorityWorkItems;
+        public bool pushedRunNext;
+        public int deferSkipCount;
+        public int consecutiveRunNextCount;
+        public int dispatchTick;
+        public ThreadPoolWorkQueue.WorkStealingQueue? lastSeenRunNextQueue;
+        public int lastSeenRunNextEpoch;
+        public long lastSeenRunNextTimestamp;
         public int queueIndex;
         public WorkQueue assignedGlobalWorkItemQueue;
         public readonly ThreadPoolWorkQueue workQueue;

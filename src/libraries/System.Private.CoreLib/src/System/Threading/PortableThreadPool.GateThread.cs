@@ -70,23 +70,24 @@ namespace System.Threading
                     {
                         uint nextGateDelayMs = delayHelper.GetNextDelay(currentTimeMs);
                         bool wasSignaledToWake;
-                        if (!ThreadPoolWorkQueue.s_deferWorkerRequests)
+                        if (!ThreadPoolWorkQueue.s_deferWorkerRequests || !ThreadPoolWorkQueue.HasAnyDeferredWork())
                         {
                             wasSignaledToWake = DelayEvent.WaitOne((int)nextGateDelayMs);
                             currentTimeMs = Environment.TickCount;
                         }
                         else
                         {
-                            // Worker requests may be deferred, check for stalled local work at a finer granularity than
-                            // the other gate activities. This is the backstop for the case where all other workers are
-                            // parked and a worker holding deferred work stays busy without blocking.
+                            // Worker requests may be deferred, check for stalled local work as a backstop when
+                            // deferred work is present and no watcher is covering it (e.g. spin limit = 0).
                             int delayStartTimeMs = currentTimeMs;
                             while (true)
                             {
                                 wasSignaledToWake = DelayEvent.WaitOne((int)Math.Min(nextGateDelayMs, StalledWorkCheckPeriodMs));
                                 currentTimeMs = Environment.TickCount;
                                 ThreadPoolWorkQueue.CheckForStalledWork();
-                                if (wasSignaledToWake || (uint)(currentTimeMs - delayStartTimeMs) >= nextGateDelayMs)
+                                if (wasSignaledToWake ||
+                                    (uint)(currentTimeMs - delayStartTimeMs) >= nextGateDelayMs ||
+                                    !ThreadPoolWorkQueue.HasAnyDeferredWork())
                                 {
                                     break;
                                 }

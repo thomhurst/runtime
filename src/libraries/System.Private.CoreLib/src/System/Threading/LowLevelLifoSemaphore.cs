@@ -30,16 +30,13 @@ namespace System.Threading
         private readonly short _maxSpinCount;
         private readonly short _threadWakeCooldownUsec;
         private readonly Action _onWait;
-        private readonly Func<bool, bool>? _onSpin;
+        private readonly Func<bool, int>? _onSpin;
 
-        // Number of threads currently spinning in WaitSlow
-        private int _spinnerCount;
+        // Place spinner/watcher state on its own cache line so hot workers reading HasSpinners
+        // do not false-share with _blockerStackLock or _pendingWake.
+        private CacheLineSeparatedSpinnerState _spinnerState;
 
-        // 1 while a thread is spinning beyond the usual limit at the request of the onSpin callback. Only one thread
-        // at a time does that.
-        private int _extendedSpinner;
-
-        public bool HasSpinners => Volatile.Read(ref _spinnerCount) != 0;
+        public bool HasSpinners => Volatile.Read(ref _spinnerState._spinnerCount) != 0;
 
         // When we need to block threads we use a linked list of per-thread blockers.
         // When we need to wake a worker, we pop the topmost blocker and release it.
@@ -75,7 +72,7 @@ namespace System.Threading
         // the releasers are the hot threads that do the actual work (as opposed to threads who are parking/unparking).
         private int _pendingWake;
 
-        public LowLevelLifoSemaphore(Action onWait, Func<bool, bool>? onSpin = null)
+        public LowLevelLifoSemaphore(Action onWait, Func<bool, int>? onSpin = null)
         {
             _separated = default;
             _onWait = onWait;
@@ -117,6 +114,24 @@ namespace System.Threading
             return WaitSlow(timeoutMs);
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private bool TryAcquireSignal()
+        {
+            Counts counts = _separated._counts;
+            if (counts.SignalCount != 0)
+            {
+                Counts newCounts = counts;
+                newCounts.DecrementSignalCount();
+                Counts countsBeforeUpdate = _separated._counts.InterlockedCompareExchange(newCounts, counts);
+                if (countsBeforeUpdate == counts)
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
         private bool WaitSlow(int timeoutMs)
         {
             int spinsRemaining = Environment.IsSingleProcessor ? 0 : _maxSpinCount;
@@ -125,74 +140,177 @@ namespace System.Threading
                 return WaitNoSpin(timeoutMs);
             }
 
-            Interlocked.Increment(ref _spinnerCount);
+            if (_onSpin is null)
+            {
+                uint iter = 0;
+                while (spinsRemaining > 0)
+                {
+                    spinsRemaining -= Backoff.Exponential(iter++);
+                    if (TryAcquireSignal())
+                    {
+                        return true;
+                    }
+                }
+
+                return WaitNoSpin(timeoutMs);
+            }
+
+            Interlocked.Increment(ref _spinnerState._spinnerCount);
 
             bool isExtendedSpinner = false;
+            bool watcherNotifiedWait = false;
+            long watcherStartMs = 0;
             uint iteration = 0;
             while (true)
             {
-                spinsRemaining -= Backoff.Exponential(iteration++);
-
-                // The callback may signal this semaphore, which would then be consumed below. It returns true if the
-                // spinning should continue past the usual limit, because there is work that this thread may soon need to
-                // pick up.
-                bool keepSpinning = _onSpin is not null && _onSpin(false);
-
-                Counts counts = _separated._counts;
-                if (counts.SignalCount != 0)
+                if (spinsRemaining > 0)
                 {
-                    Counts newCounts = counts;
-                    newCounts.DecrementSignalCount();
-                    Counts countsBeforeUpdate = _separated._counts.InterlockedCompareExchange(newCounts, counts);
-                    if (countsBeforeUpdate == counts)
+                    spinsRemaining -= Backoff.Exponential(iteration++);
+
+                    // Record initial observation early and check periodically (~every 15-20us) if no watcher is active,
+                    // skipping the first few nanosecond backoff steps so short bursts don't pay scan overhead.
+                    if (iteration >= 4 && (iteration & 3) == 0 && _onSpin is not null && Volatile.Read(ref _spinnerState._extendedSpinner) == 0)
                     {
-                        // we've consumed a signal
+                        if (_onSpin(false) == ThreadPoolWorkQueue.WorkerSpinAction_WorkRequested && TryAcquireSignal())
+                        {
+                            StopSpinning(isExtendedSpinner);
+                            return true;
+                        }
+                    }
+
+                    if (TryAcquireSignal())
+                    {
+                        StopSpinning(isExtendedSpinner);
+                        return true;
+                    }
+
+                    if (spinsRemaining > 0)
+                    {
+                        continue;
+                    }
+                }
+                else
+                {
+                    // Extended watcher in short Spin phase (waiting for a potentially stalled item to reach StalledWorkUs).
+                    Backoff.Exponential(iteration++);
+
+                    if (TryAcquireSignal())
+                    {
                         StopSpinning(isExtendedSpinner);
                         return true;
                     }
                 }
 
-                if (spinsRemaining <= 0)
+                // Either spinsRemaining just reached <= 0, or we are the single extended watcher checking progress.
+                if (_onSpin is null)
                 {
-                    if (!keepSpinning)
+                    break;
+                }
+
+                if (!isExtendedSpinner && Volatile.Read(ref _spinnerState._extendedSpinner) != 0)
+                {
+                    // Another thread is already watching deferred work; park normally.
+                    break;
+                }
+
+                int spinAction = _onSpin(false);
+                if (spinAction == ThreadPoolWorkQueue.WorkerSpinAction_WorkRequested)
+                {
+                    if (TryAcquireSignal())
                     {
+                        StopSpinning(isExtendedSpinner);
+                        return true;
+                    }
+                }
+                else if (spinAction == ThreadPoolWorkQueue.WorkerSpinAction_None)
+                {
+                    break;
+                }
+
+                if (!isExtendedSpinner)
+                {
+                    if (Interlocked.Exchange(ref _spinnerState._extendedSpinner, 1) != 0)
+                    {
+                        // Another thread claimed the watcher role first.
                         break;
                     }
 
-                    if (!isExtendedSpinner)
-                    {
-                        if (_extendedSpinner != 0 || Interlocked.Exchange(ref _extendedSpinner, 1) != 0)
-                        {
-                            // Another thread is already doing the extended spinning
-                            break;
-                        }
+                    isExtendedSpinner = true;
+                }
 
-                        isExtendedSpinner = true;
+                if (spinAction == ThreadPoolWorkQueue.WorkerSpinAction_SleepWatch)
+                {
+                    if (watcherStartMs == 0 && timeoutMs > 0)
+                    {
+                        watcherStartMs = Environment.TickCount64;
+                    }
+
+                    if (!watcherNotifiedWait)
+                    {
+                        _onWait();
+                        watcherNotifiedWait = true;
+                    }
+
+                    // Park interruptibly on this semaphore with a 1ms timeout:
+                    // - Any Signal() (global work, burst, blocking hook) wakes us immediately (~3-5us).
+                    // - Otherwise we wake after ~1ms to check for stalled work at <0.5% CPU instead of 100% spinning.
+                    if (WaitNoSpinForWatcher(1))
+                    {
+                        StopSpinning(isExtendedSpinner: true);
+                        return true;
+                    }
+
+                    if (timeoutMs > 0 && Environment.TickCount64 - watcherStartMs >= timeoutMs)
+                    {
+                        StopSpinning(isExtendedSpinner: true);
+                        return false;
                     }
                 }
             }
 
-            StopSpinning(isExtendedSpinner);
-            return WaitNoSpin(timeoutMs);
+            bool requestedOnStop = StopSpinning(isExtendedSpinner);
+            if (requestedOnStop && TryAcquireSignal())
+            {
+                return true;
+            }
+
+            int remainingTimeoutMs = timeoutMs;
+            if (watcherStartMs != 0 && timeoutMs > 0)
+            {
+                long remaining = timeoutMs - (Environment.TickCount64 - watcherStartMs);
+                if (remaining <= 0)
+                {
+                    return requestedOnStop ? WaitNoSpin(1) : false;
+                }
+                remainingTimeoutMs = (int)remaining;
+            }
+
+            return WaitNoSpinCore(remainingTimeoutMs, notifyOnWait: !watcherNotifiedWait);
         }
 
-        private void StopSpinning(bool isExtendedSpinner)
+        private bool StopSpinning(bool isExtendedSpinner)
         {
             if (isExtendedSpinner)
             {
-                Volatile.Write(ref _extendedSpinner, 0);
+                Volatile.Write(ref _spinnerState._extendedSpinner, 0);
             }
 
             // The decrement is a full fence. Callers that skip signaling the semaphore because there is a spinner
             // check for spinners after publishing their work, so either they see that there are no spinners, or the
             // callback below sees their work.
-            if (Interlocked.Decrement(ref _spinnerCount) == 0)
+            if (Interlocked.Decrement(ref _spinnerState._spinnerCount) == 0 && _onSpin is not null)
             {
-                _onSpin?.Invoke(true);
+                return _onSpin(true) == ThreadPoolWorkQueue.WorkerSpinAction_WorkRequested;
             }
+
+            return false;
         }
 
-        public bool WaitNoSpin(int timeoutMs)
+        public bool WaitNoSpin(int timeoutMs) => WaitNoSpinCore(timeoutMs, notifyOnWait: true);
+
+        private bool WaitNoSpinForWatcher(int pollTimeoutMs) => WaitNoSpinCore(pollTimeoutMs, notifyOnWait: false);
+
+        private bool WaitNoSpinCore(int timeoutMs, bool notifyOnWait)
         {
             if (timeoutMs == 0)
                 return false;
@@ -206,7 +324,7 @@ namespace System.Threading
             // caller wants to park the thread.
             MaybeWakeWaiter(counts);
 
-            return WaitAsWaiter(timeoutMs);
+            return WaitAsWaiter(timeoutMs, notifyOnWait);
         }
 
         // If we have signals and have waiters, we need to make sure at least one is waking.
@@ -260,11 +378,14 @@ namespace System.Threading
             while (HasWaitersToWake(counts));
         }
 
-        private bool WaitAsWaiter(int timeoutMs)
+        private bool WaitAsWaiter(int timeoutMs, bool notifyOnWait)
         {
             Debug.Assert(timeoutMs > 0 || timeoutMs == -1);
 
-            _onWait();
+            if (notifyOnWait)
+            {
+                _onWait();
+            }
 
             while (true)
             {
@@ -633,6 +754,18 @@ namespace System.Threading
             /// <safety>The struct's single field is cache-line padded and overlaps nothing; Counts wraps only a ulong, so accessing it cannot forge a managed reference or read out of bounds.</safety>
             [FieldOffset(PaddingHelpers.CACHE_LINE_SIZE)]
             public safe Counts _counts;
+        }
+
+        [StructLayout(LayoutKind.Explicit, Size = 2 * PaddingHelpers.CACHE_LINE_SIZE)]
+        private struct CacheLineSeparatedSpinnerState
+        {
+            /// <safety>Cache-line padded primitive fields that do not overlap.</safety>
+            [FieldOffset(PaddingHelpers.CACHE_LINE_SIZE)]
+            public safe int _spinnerCount;
+
+            /// <safety>Cache-line padded primitive fields that do not overlap.</safety>
+            [FieldOffset(PaddingHelpers.CACHE_LINE_SIZE + sizeof(int))]
+            public safe int _extendedSpinner;
         }
     }
 }

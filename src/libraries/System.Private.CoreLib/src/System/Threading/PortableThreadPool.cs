@@ -495,9 +495,6 @@ namespace System.Threading
             }
         }
 
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        internal void EnsureGateThreadRunning() => GateThread.EnsureRunning(this);
-
         internal static bool HasSpinningWorkers => WorkerThread.HasSpinningWorkers;
 
         private bool OnGen2GCCallback()
