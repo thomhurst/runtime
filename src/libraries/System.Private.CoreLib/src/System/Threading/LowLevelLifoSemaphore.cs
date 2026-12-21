@@ -25,12 +25,26 @@ namespace System.Threading
         // If it woke in under 4 microseconds, it was likely a fast/trivial wake without blocking.
         private const int DefaultWakeCooldown = 4;
 
+        // Default interruptible watcher poll interval in microseconds when deferred work is actively progressing.
+        private const int DefaultWatcherSleepUs = 100;
+
         private CacheLineSeparatedCounts _separated;
 
         private readonly short _maxSpinCount;
         private readonly short _threadWakeCooldownUsec;
+        private readonly int _watcherSleepUs;
         private readonly Action _onWait;
         private readonly Func<bool, int>? _onSpin;
+
+#if TARGET_WINDOWS
+        // On Windows, WaitOnAddress only supports millisecond timeouts (rounded to the 15.6ms system tick by default).
+        // Use a single lazy high-resolution waitable timer (~0.5ms) paired with an auto-reset wake event so the
+        // designated watcher stays responsive without busy-spinning or raising global timer resolution.
+        private IntPtr _watcherTimer;
+        private IntPtr _watcherWakeEvent;
+        private int _watcherTimerInitState; // 0 = uninitialized, 1 = available, -1 = unavailable
+        private int _watcherWaitingOnTimer;
+#endif
 
         // Place spinner/watcher state on its own cache line so hot workers reading HasSpinners
         // do not false-share with _blockerStackLock or _pendingWake.
@@ -89,6 +103,12 @@ namespace System.Threading
                 "ThreadPool_UnfairSemaphoreWakeCooldown",
                 DefaultWakeCooldown,
                 false);
+
+            _watcherSleepUs = AppContextConfigHelper.GetInt32Config(
+                "System.Threading.ThreadPool.WatcherSleepUs",
+                "DOTNET_ThreadPool_WatcherSleepUs",
+                DefaultWatcherSleepUs,
+                allowNegative: false);
         }
 
         public bool Wait(int timeoutMs)
@@ -238,7 +258,7 @@ namespace System.Threading
                     isExtendedSpinner = true;
                 }
 
-                if (spinAction == ThreadPoolWorkQueue.WorkerSpinAction_SleepWatch)
+                if (spinAction == ThreadPoolWorkQueue.WorkerSpinAction_SleepWatch && _watcherSleepUs > 0)
                 {
                     if (watcherStartMs == 0 && timeoutMs > 0)
                     {
@@ -251,10 +271,10 @@ namespace System.Threading
                         watcherNotifiedWait = true;
                     }
 
-                    // Park interruptibly on this semaphore with a 1ms timeout:
+                    // Park interruptibly for _watcherSleepUs (default 150us on Unix, ~500us high-res timer on Windows):
                     // - Any Signal() (global work, burst, blocking hook) wakes us immediately (~3-5us).
-                    // - Otherwise we wake after ~1ms to check for stalled work at <0.5% CPU instead of 100% spinning.
-                    if (WaitNoSpinForWatcher(1))
+                    // - Otherwise we wake at microsecond granularity to catch mid-chain stalls at ~2-3% CPU instead of 100% spinning.
+                    if (WaitNoSpinForWatcherUs(_watcherSleepUs))
                     {
                         StopSpinning(isExtendedSpinner: true);
                         return true;
@@ -285,7 +305,7 @@ namespace System.Threading
                 remainingTimeoutMs = (int)remaining;
             }
 
-            return WaitNoSpinCore(remainingTimeoutMs, notifyOnWait: !watcherNotifiedWait);
+            return WaitNoSpinCore(remainingTimeoutMs, notifyOnWait: !watcherNotifiedWait, isMicroseconds: false);
         }
 
         private bool StopSpinning(bool isExtendedSpinner)
@@ -306,13 +326,112 @@ namespace System.Threading
             return false;
         }
 
-        public bool WaitNoSpin(int timeoutMs) => WaitNoSpinCore(timeoutMs, notifyOnWait: true);
+        public bool WaitNoSpin(int timeoutMs) => WaitNoSpinCore(timeoutMs, notifyOnWait: true, isMicroseconds: false);
 
-        private bool WaitNoSpinForWatcher(int pollTimeoutMs) => WaitNoSpinCore(pollTimeoutMs, notifyOnWait: false);
-
-        private bool WaitNoSpinCore(int timeoutMs, bool notifyOnWait)
+        private bool WaitNoSpinForWatcherUs(int timeoutUs)
         {
-            if (timeoutMs == 0)
+#if TARGET_WINDOWS
+            if (TryWaitWindowsHighResWatcher(timeoutUs, out bool acquired))
+            {
+                return acquired;
+            }
+
+            return WaitNoSpinCore(Math.Max(1, (timeoutUs + 999) / 1000), notifyOnWait: false, isMicroseconds: false);
+#else
+            return WaitNoSpinCore(timeoutUs, notifyOnWait: false, isMicroseconds: true);
+#endif
+        }
+
+#if TARGET_WINDOWS
+        private const uint CREATE_WAITABLE_TIMER_HIGH_RESOLUTION = 0x00000002;
+        private const uint TIMER_ALL_ACCESS = 0x001F0003;
+        private const uint EVENT_ALL_ACCESS = 0x001F0003;
+
+        [LibraryImport(Interop.Libraries.Kernel32, EntryPoint = "CreateWaitableTimerExW", SetLastError = true)]
+        private static partial IntPtr CreateWaitableTimerEx(IntPtr lpTimerAttributes, IntPtr lpTimerName, uint dwFlags, uint dwDesiredAccess);
+
+        [LibraryImport(Interop.Libraries.Kernel32, SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static unsafe partial bool SetWaitableTimer(IntPtr hTimer, long* lpDueTime, int lPeriod, IntPtr pfnCompletionRoutine, IntPtr lpArgToCompletionRoutine, [MarshalAs(UnmanagedType.Bool)] bool fResume);
+
+        [LibraryImport(Interop.Libraries.Kernel32, EntryPoint = "CreateEventExW", SetLastError = true)]
+        private static partial IntPtr CreateEventExRaw(IntPtr lpEventAttributes, IntPtr lpName, uint dwFlags, uint dwDesiredAccess);
+
+        [LibraryImport(Interop.Libraries.Kernel32, EntryPoint = "SetEvent", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static partial bool SetEventRaw(IntPtr hEvent);
+
+        private bool EnsureWindowsHighResWatcherInitialized()
+        {
+            int state = Volatile.Read(ref _watcherTimerInitState);
+            if (state != 0)
+            {
+                return state > 0;
+            }
+
+            IntPtr timer = CreateWaitableTimerEx(IntPtr.Zero, IntPtr.Zero, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+            if (timer == IntPtr.Zero)
+            {
+                Volatile.Write(ref _watcherTimerInitState, -1);
+                return false;
+            }
+
+            IntPtr wakeEvent = CreateEventExRaw(IntPtr.Zero, IntPtr.Zero, 0, EVENT_ALL_ACCESS);
+            if (wakeEvent == IntPtr.Zero)
+            {
+                Interop.Kernel32.CloseHandle(timer);
+                Volatile.Write(ref _watcherTimerInitState, -1);
+                return false;
+            }
+
+            _watcherTimer = timer;
+            _watcherWakeEvent = wakeEvent;
+            Volatile.Write(ref _watcherTimerInitState, 1);
+            return true;
+        }
+
+        private unsafe bool TryWaitWindowsHighResWatcher(int timeoutUs, out bool acquired)
+        {
+            acquired = false;
+            if (!EnsureWindowsHighResWatcherInitialized())
+            {
+                return false;
+            }
+
+            // Dekker handshake with Signal(): publish waiting flag with full fence before checking SignalCount.
+            Interlocked.Exchange(ref _watcherWaitingOnTimer, 1);
+            try
+            {
+                if (TryAcquireSignal())
+                {
+                    acquired = true;
+                    return true;
+                }
+
+                long dueTime = -(long)timeoutUs * 10; // relative time in 100ns ticks
+                if (!SetWaitableTimer(_watcherTimer, &dueTime, 0, IntPtr.Zero, IntPtr.Zero, fResume: false))
+                {
+                    return false;
+                }
+
+                nint* handles = stackalloc nint[2];
+                handles[0] = _watcherWakeEvent;
+                handles[1] = _watcherTimer;
+                Interop.Kernel32.WaitForMultipleObjectsEx(2, (IntPtr)handles, Interop.BOOL.FALSE, 2, Interop.BOOL.FALSE);
+            }
+            finally
+            {
+                Volatile.Write(ref _watcherWaitingOnTimer, 0);
+            }
+
+            acquired = TryAcquireSignal();
+            return true;
+        }
+#endif
+
+        private bool WaitNoSpinCore(int timeout, bool notifyOnWait, bool isMicroseconds)
+        {
+            if (timeout == 0)
                 return false;
 
             Counts counts = _separated._counts.InterlockedIncrementWaiterCount();
@@ -324,7 +443,7 @@ namespace System.Threading
             // caller wants to park the thread.
             MaybeWakeWaiter(counts);
 
-            return WaitAsWaiter(timeoutMs, notifyOnWait);
+            return WaitAsWaiter(timeout, notifyOnWait, isMicroseconds);
         }
 
         // If we have signals and have waiters, we need to make sure at least one is waking.
@@ -378,9 +497,9 @@ namespace System.Threading
             while (HasWaitersToWake(counts));
         }
 
-        private bool WaitAsWaiter(int timeoutMs, bool notifyOnWait)
+        private bool WaitAsWaiter(int timeout, bool notifyOnWait, bool isMicroseconds)
         {
-            Debug.Assert(timeoutMs > 0 || timeoutMs == -1);
+            Debug.Assert(timeout > 0 || (!isMicroseconds && timeout == -1));
 
             if (notifyOnWait)
             {
@@ -395,7 +514,7 @@ namespace System.Threading
                 // workers that have not been woken for very long time.
                 // We do not need to reduce the timeout after spurious wakes as that will only result
                 // in workers that are woken spuriously to eventually exit and be replaced by new workers.
-                if (!Block(timeoutMs))
+                if (!Block(timeout, isMicroseconds))
                 {
                     // Unregister the waiter, but do not decrement wake count, the thread did not observe a wake.
                     _separated._counts.InterlockedDecrementWaiterCount();
@@ -466,11 +585,17 @@ namespace System.Threading
             // Increment signal count. This enables one-shot acquire.
             Counts counts = _separated._counts.InterlockedIncrementSignalCount();
             MaybeWakeWaiter(counts);
+#if TARGET_WINDOWS
+            if (counts.WaiterCount == 0 && Volatile.Read(ref _watcherWaitingOnTimer) != 0)
+            {
+                SetEventRaw(_watcherWakeEvent);
+            }
+#endif
         }
 
-        private bool Block(int timeoutMs)
+        private bool Block(int timeout, bool isMicroseconds)
         {
-            Debug.Assert(timeoutMs >= -1);
+            Debug.Assert(timeout >= -1);
 
             LifoBlockerNode? blockerNode = t_blockerNode;
             if (blockerNode == null)
@@ -521,7 +646,7 @@ namespace System.Threading
 
                 try
                 {
-                    while (!blockerNode._blocker.TimedWait(timeoutMs))
+                    while (!(isMicroseconds ? blockerNode._blocker.TimedWaitMicroseconds(timeout) : blockerNode._blocker.TimedWait(timeout)))
                     {
                         if (TryRemove(blockerNode))
                         {
@@ -533,7 +658,8 @@ namespace System.Threading
                         // We can't leave or the wake could be lost, so let's wait again.
                         // The blocker is likely woken already, but give it some extra time,
                         // just so we do not keep coming here again.
-                        timeoutMs = 10;
+                        isMicroseconds = false;
+                        timeout = 10;
                     }
                 }
                 finally

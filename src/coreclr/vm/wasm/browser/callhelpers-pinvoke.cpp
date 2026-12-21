@@ -115,6 +115,7 @@ extern "C" {
     void SystemNative_LowLevelMonitor_Release (void *);
     void SystemNative_LowLevelMonitor_Signal_Release (void *);
     int32_t SystemNative_LowLevelMonitor_TimedWait (void *, int32_t);
+    int32_t SystemNative_LowLevelMonitor_TimedWaitMicroseconds (void *, int32_t);
     void SystemNative_LowLevelMonitor_Wait (void *);
     int32_t SystemNative_MAdvise (void *, uint64_t, int32_t);
     void * SystemNative_MMap (void *, uint64_t, int32_t, int32_t, void *, int64_t);
@@ -260,6 +261,7 @@ static const Entry s_libSystem_Native [] = {
     DllImportEntry(SystemNative_LowLevelMonitor_Release) // System.Private.CoreLib
     DllImportEntry(SystemNative_LowLevelMonitor_Signal_Release) // System.Private.CoreLib
     DllImportEntry(SystemNative_LowLevelMonitor_TimedWait) // System.Private.CoreLib
+    DllImportEntry(SystemNative_LowLevelMonitor_TimedWaitMicroseconds) // System.Private.CoreLib
     DllImportEntry(SystemNative_LowLevelMonitor_Wait) // System.Private.CoreLib
     DllImportEntry(SystemNative_MAdvise) // System.IO.MemoryMappedFiles
     DllImportEntry(SystemNative_MMap) // System.IO.MemoryMappedFiles
